@@ -191,6 +191,12 @@ class CoverageSet():
 # where:
 # K(q_i, β_j) = ∫_{F(q_i)} β_j(θ) dθ - p(q_i)/c(q_i)∫_{0}^{1} β_j(θ) dθ
 
+def overlap(a, b, n):
+    '''∫_a^b β_j dθ for all j, going forward around the loop (a > b wraps through θ=1).'''
+    e = np.arange(n + 1) / n
+    pieces = [(a, b)] if a <= b else [(a, 1.0), (0.0, b)]
+    return sum(np.clip(np.minimum(hi, e[1:]) - np.maximum(lo, e[:-1]), 0, None) for lo, hi in pieces)
+
 class StabilityCondition():
     '''The stability condition for the inverse speed controller is defined by a set of inequalities that must be satisfied for all points of interest.'''
 
@@ -209,7 +215,7 @@ class StabilityCondition():
             for a, b in CoverageSet(self.path, self.robot, poi).coverage_intervals:
 
                 # length of [a, b] that falls inside bin [edges[j], edges[j+1])
-                K[i] += np.clip(np.minimum(b, edges[1:]) - np.maximum(a, edges[:-1]), 0, None)
+                K[i] += overlap(a, b, n)
 
             K[i] -= (poi.production_function / poi.consumption_function) / n
 
@@ -260,3 +266,120 @@ class StabilizingLP():
             return res.x[:-1], res.x[-1]  # return α and B
         else:
             raise ValueError("Linear program did not converge: " + res.message)
+
+# For an optimal controller, we want to minimize the maximum value of the accumulation field over the region of interest Q.
+# Our goal is therefore to minimize the cost function:
+# 𝓗(v) = max_{q ∈ Q} (lim sup _{t→∞} Z(q, t))
+# Over all possible speed controllers v
+# The maximum steady state value for a given point of interest q is given by:
+# 𝓗(q, v) = (lim sup _{t→∞} Z(q, t))
+# They go through some intermediate steps to show  that for any finite time T, the accumulation function is bounded by 𝓗(v)
+# Essentially, since the robot is moving along a closed path, it will eventually return to any point of interest q and the accumulation function will be bounded by the maximum value of the accumulation function over a finite time interval.
+
+# 𝓗(q, v) = max_{k ∈ {1, ..., l}}_{b ∈ {1, ..., l-1}} X_{k,b}(q)
+# where:
+# X_{k,b} = p(q)∫_{y_{k-b}}^{x_{k+1}} dθ/v(θ) - c(q)Σ_{w=0}^{b-1} ∫_{x_{k-w}}^{y_{k-w}} dθ/v(θ)
+class SteadyStateUpperBound():
+    '''Rows X_{k,b}(q, β_j) of the Theorem III.7 LP for one point q.
+    Each row is a length-n vector; X_{k,b}(q) for a given controller is row @ alpha.'''
+    def __init__(self, path: Path, robot: Robot, poi: PointOfInterest, n: int):
+        self.coverage_set = CoverageSet(path, robot, poi)
+        self.X_rows = self.compute_X_rows(poi.production_function, poi.consumption_function, n)
+
+    def compute_X_rows(self, p, c, n):
+        intervals = self.coverage_set.merged_intervals
+        l = len(intervals)
+        rows = []
+        for k in range(l):
+            x_next = intervals[(k + 1) % l][0]                 # x_{k+1}
+            for b in range(l):                                  # b = 0 … l-1
+                y_start = intervals[(k - b) % l][1]             # y_{k-b}
+                row = p * overlap(y_start, x_next, n)           # p ∫_{y_{k-b}}^{x_{k+1}} β_j
+                for w in range(b):
+                    xw, yw = intervals[(k - w) % l]
+                    row -= c * overlap(xw, yw, n)               # c ∫_{x_{k-w}}^{y_{k-w}} β_j
+                rows.append(row)
+        return rows
+
+# Minimizing the steady state field with a speed controller v results in the following linear program:
+# minimize V subject to :
+# Σ_{j=1}^{n} α_j X_{k,b}(q_i,β_j) ≤ V for all q_i ∈ Q, k = 1, ..., l(q_i), b = 0, ..., l_i-1
+# Σ_{j=1}^{n} α_j K(q_i, β_j) > 0 
+# 1/v_max_j ≤ α_j ≤ 1/v_min_j for all j = 1, ..., n
+
+class OptimizingLP():
+    '''The steady state linear program for minimizing the steady state field with a speed controller.'''
+    def __init__(self, path: Path, robot: Robot, pois: list, basis_functions: list, v_min, v_max, eps=1e-6):
+        self.path = path
+        self.robot = robot
+        self.pois = pois
+        self.basis_functions = basis_functions
+        self.v_min = v_min
+        self.v_max = v_max
+        self.num_basis_functions = len(basis_functions)
+        self.num_pois = len(pois)
+        self.K_matrix = StabilityCondition(path, robot, pois, basis_functions).K_matrix
+        self.eps = eps
+        self.X_matrices = self.X_matrices = [SteadyStateUpperBound(path, robot, poi, self.num_basis_functions).X_rows for poi in pois]
+        self.A_ub, self.b_ub, self.bounds = self.construct_lp_constraints()
+
+    def construct_lp_constraints(self):
+        '''Construct the constraints for the linear program.'''
+        # We want to minimize V subject to the constraints:
+        # Σ_{j=1}^{n} α_j X_{k,b}(q_i,β_j) ≤ V for all q_i ∈ Q, k = 1, ..., l(q_i), b = 0, ..., l(q_i)-1
+        # Σ_{j=1}^{n} α_j K(q_i, β_j) > 0 
+        # 1/v_max_j ≤ α_j ≤ 1/v_min_j for all j = 1, ..., n
+
+        # Since linprog only handles ≤ constraints, we can rewrite the first constraint as:
+        # Σ αⱼ X_{k,b}(qᵢ,βⱼ) - V ≤ 0 for all q_i ∈ Q
+
+        A_ub = []
+        b_ub = []
+        for i in range(self.num_pois):
+            for X_k_b in self.X_matrices[i]:
+                A_ub.append(np.hstack([X_k_b, -1]))  # -V
+                b_ub.append(-self.eps)
+
+        A_ub = np.array(A_ub)
+        b_ub = np.array(b_ub)
+
+        bounds = [(1/self.v_max, 1/self.v_min) for _ in range(self.num_basis_functions)] + [(None, None)]
+
+        return A_ub, b_ub, bounds
+
+    def solve(self):
+        '''Solve the linear program to find the optimal coefficients of the inverse speed controller.'''
+        c = np.zeros(self.num_basis_functions + 1)
+        c[-1] = 1  # minimize V
+        res = linprog(c, A_ub=self.A_ub, b_ub=self.b_ub, bounds=self.bounds, method='highs')
+        if res.success:
+            alpha = res.x[:-1]
+            V = res.x[-1]
+            if self.K_matrix @ alpha <= 0:
+                raise ValueError("Linear program did not find a stabilizing solution: K @ α <= 0")
+            return alpha, V  # return α and V
+        else:
+            raise ValueError("Linear program did not converge: " + res.message)
+
+def main():
+    # Example usage of the classes defined above
+    path = Path(lemniscate)
+    sensor_envelope = Envelope(radius=0.5)
+    robot = Robot(sensor_envelope=sensor_envelope, position=path.get_position(0))
+    
+    pois = [
+        PointOfInterest(position=(0.5, 0.5), production_function=1.0, consumption_function=2.0),
+        PointOfInterest(position=(-0.5, -0.5), production_function=1.5, consumption_function=3.0)
+    ]
+    
+    basis_functions = [partial(basis_function, j=j, n=10) for j in range(1, 11)]
+    
+    stability_condition = StabilityCondition(path, robot, pois, basis_functions)
+    optimizing_lp = OptimizingLP(stability_condition, v_min=0.1, v_max=1.0)
+    
+    alpha, V = optimizing_lp.solve()
+    print("Optimal coefficients (α):", alpha)
+    print("Optimal V:", V)
+
+if __name__ == "__main__":
+    main()
