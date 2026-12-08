@@ -7,6 +7,7 @@
 import numpy as np
 import matplotlib.pyplot as plt
 from functools import partial
+from scipy.optimize import linprog
 
 # First, try to recreate one of the example plots from the paper.
 
@@ -75,13 +76,15 @@ class Robot():
 
     def __init__(self, sensor_envelope: Envelope, position=(0, 0), speed=0):
         self.sensor_envelope = sensor_envelope
+        self.theta = 0.0  # normalized arc-length parameter, θ ∈ [0, 1]
         self.position = position
         self.speed = speed
 
     def update_position(self, v, path, dt):
         '''Update the position of the robot based on its speed and the path it is following.'''
-        theta = (theta + v * dt) % 1.0
+        theta = (self.theta + v * dt) % 1.0
         self.position = path.get_position(theta)
+        self.theta = theta
         return theta, self.position
 
 class AccumulationFunction():
@@ -98,7 +101,7 @@ class AccumulationFunction():
         𝓑(θ(t)) is the sensor envelope of the robot at time t
         θ(t) is the position of the robot on the path at time t'''
 
-    def __init__(self, initial_value=0, Q=[]):
+    def __init__(self, initial_value=0, Q=None):
         self.POIs = Q
         self.values = [initial_value for _ in range(len(Q))]
 
@@ -143,7 +146,8 @@ class SpeedController():
     def get_speed(self, theta):
         '''Get the speed of the robot at position θ on the path.'''
         v_inv = sum(alpha * beta(theta) for alpha, beta in zip(self.coefficients, self.basis_functions))
-        return 1 / v_inv if v_inv != 0 else self.v_min
+        assert v_inv != 0, "Inverse speed is zero, cannot compute speed."
+        return 1 / v_inv 
 
 class CoverageSet():
     '''The coverage set extracts the intervals of θ where the robot's sensor envelope covers some point q.'''
@@ -153,8 +157,9 @@ class CoverageSet():
         self.poi = poi
         self.num_samples = num_samples
         self.coverage_intervals = self.compute_coverage_intervals()
+        assert len(self.coverage_intervals) > 0, f"No coverage intervals found. The robot's sensor envelope does not cover the point {self.poi.position}."
+        self.merged_intervals = self.merge_intervals()
 
-    ## This implementation returns θ intervals, however, the paper defines the intervals in terms of x and y. I believe this is fine since x and y position can always be computed from θ
     def compute_coverage_intervals(self):
         '''Compute the intervals of θ where the robot's sensor envelope covers the point of interest.'''
         theta_samples = np.linspace(0, 1, self.num_samples)
@@ -171,3 +176,87 @@ class CoverageSet():
             intervals.append((start, 1.0))
         return intervals
 
+    def merge_intervals(self):
+        '''Join the interval ending at θ=1 with the one starting at θ=0 (they are one interval on the loop).'''
+        iv = list(self.coverage_intervals)
+        if len(iv) > 1 and iv[0][0] == 0.0 and iv[-1][1] == 1.0:
+            iv[0] = (iv[-1][0], iv[0][1])   # wrapped interval, a > b
+            iv.pop()
+        return iv
+
+# The stability condition for the inverse speed controller is given by:
+# Σ_{j=1}^{n} α_j ∫_{F(q_i)} β_j(θ) dθ > p(q_i)/c(q_i) Σ_{j=1}^{n} α_j ∫_{0}^{1} β_j(θ) dθ for all q_i ∈ Q
+# This then becomes:
+# Σ_{j=1}^{n} α_j K(q_i, β_j) > 0
+# where:
+# K(q_i, β_j) = ∫_{F(q_i)} β_j(θ) dθ - p(q_i)/c(q_i)∫_{0}^{1} β_j(θ) dθ
+
+class StabilityCondition():
+    '''The stability condition for the inverse speed controller is defined by a set of inequalities that must be satisfied for all points of interest.'''
+
+    def __init__(self, path: Path, robot: Robot, pois: list, basis_functions: list):
+        self.path = path
+        self.robot = robot
+        self.pois = pois
+        self.basis_functions = basis_functions
+        self.K_matrix = self.compute_K_matrix()
+
+    def compute_K_matrix(self):
+        n = len(self.basis_functions)
+        edges = np.arange(n + 1) / n
+        K = np.zeros((len(self.pois), n))
+        for i, poi in enumerate(self.pois):
+            for a, b in CoverageSet(self.path, self.robot, poi).coverage_intervals:
+
+                # length of [a, b] that falls inside bin [edges[j], edges[j+1])
+                K[i] += np.clip(np.minimum(b, edges[1:]) - np.maximum(a, edges[:-1]), 0, None)
+
+            K[i] -= (poi.production_function / poi.consumption_function) / n
+
+        return K
+
+# A linear program cannot handle strict > 0 so we use Remark III.2 to convert the optimization to:
+# maximize B subject to the constraints:
+# Σ_{j=1}^{n} α_j K(q_i, β_j) ≥ B for all q_i ∈ Q
+# 1/v_max_j ≤ α_j ≤ 1/v_min_j for all j = 1, ..., n
+
+# since linprog only handles ≤ constraints
+
+class StabilizingLP():
+    '''The stabilizing linear program is defined by the stability condition and the bounds on the coefficients of the inverse speed controller.'''
+    def __init__(self, stability_condition: StabilityCondition, v_min, v_max):
+        self.stability_condition = stability_condition
+        self.v_min = v_min
+        self.v_max = v_max
+        self.num_basis_functions = len(stability_condition.basis_functions)
+        self.num_pois = len(stability_condition.pois)
+        self.K_matrix = stability_condition.K_matrix
+        self.A_ub, self.b_ub, self.bounds = self.construct_lp_constraints()
+
+    def construct_lp_constraints(self):
+        '''Construct the constraints for the linear program.'''
+        # We want to maximize B subject to the constraints:
+        # Σ_{j=1}^{n} α_j K(q_i, β_j) ≥ B for all q_i ∈ Q
+        # 1/v_max_j ≤ α_j ≤ 1/v_min_j for all j = 1, ..., n
+
+        # Since linprog only handles ≤ constraints, we can rewrite the first constraint as:
+        # −Σ αⱼ K(qᵢ,βⱼ) + B ≤ 0 for all q_i ∈ Q
+
+        A_ub = np.hstack([-self.K_matrix, np.ones((self.num_pois, 1))])
+        b_ub = np.zeros(self.num_pois)
+
+        bounds = [(1/self.v_max, 1/self.v_min) for _ in range(self.num_basis_functions)] + [(None, None)]
+
+        return A_ub, b_ub, bounds
+
+    def solve(self):
+        '''Solve the linear program to find the optimal coefficients of the inverse speed controller.'''
+        c = np.zeros(self.num_basis_functions + 1)
+        c[-1] = -1  # maximize B
+        res = linprog(c, A_ub=self.A_ub, b_ub=self.b_ub, bounds=self.bounds, method='highs')
+        if res.success:
+            if res.x[-1] <= 0:
+                raise ValueError("Linear program did not find a stabilizing solution: B <= 0")
+            return res.x[:-1], res.x[-1]  # return α and B
+        else:
+            raise ValueError("Linear program did not converge: " + res.message)
