@@ -7,6 +7,8 @@
 import numpy as np
 import matplotlib.pyplot as plt
 from functools import partial
+import os
+import uuid
 from scipy.optimize import linprog
 
 # First, try to recreate one of the example plots from the paper.
@@ -14,9 +16,9 @@ from scipy.optimize import linprog
 # the path θ is a function of time and has range [0, 1]
 # Since the path must be closed, we can define it as a function of time that is periodic with period T.
 # 
-def lemniscate(t, cx=0.0, cy=0.0, a=1.0, b=1.0):
+def lemniscate(t, cx=0.0, cy=0.0, a=1.0, b=1.0, c=2.0, d=1.0):
     '''Raw figure-eight curve, t in [0, 2π]. Not arc-length parameterized.'''
-    return (cx - a * np.sin(2*t), cy - b * np.sin(t))
+    return (cx - a * np.sin(c*t), cy - b * np.sin(d*t))
 
 class Path():
     '''The paper defines the path as a closed curve γ: [0, 1] → ℝ², θ ↦ γ(θ) = (x(θ), y(θ)) with γ(0) = γ(1).
@@ -40,10 +42,10 @@ class Path():
         '''γ(θ). Works for a scalar θ or an array of θ values.'''
         return np.column_stack(self.raw_curve(self.theta_to_t(theta))).squeeze()
 
-def path_function(cx, cy, a, b, t):
+def path_function(cx, cy, a, b, c, d, t):
     '''Define the path of the robot as a function of time.'''
     # Example from the paper: lemniscate of Gerono
-    return (cx - a * np.sin(2*t), cy - b * np.sin(t))
+    return (cx - a * np.sin(c*t), cy - b * np.sin(d*t))
 
 class Envelope():
     '''The sensor envelope of the robot is defined as a function of the position of the robot on the path. 
@@ -163,18 +165,33 @@ class CoverageSet():
     def compute_coverage_intervals(self):
         '''Compute the intervals of θ where the robot's sensor envelope covers the point of interest.'''
         theta_samples = np.linspace(0, 1, self.num_samples)
-        coverage = [self.robot.sensor_envelope.contains(self.poi.position, self.path.get_position(theta)) for theta in theta_samples]
+        coverage = [self.is_covered(theta) for theta in theta_samples]
         intervals = []
         start = None
         for i, covered in enumerate(coverage):
             if covered and start is None:
-                start = theta_samples[i]
+                start = 0.0 if i == 0 else self.find_boundary(theta_samples[i-1], theta_samples[i])
             elif not covered and start is not None:
-                intervals.append((start, theta_samples[i]))
+                intervals.append((start, self.find_boundary(theta_samples[i-1], theta_samples[i])))
                 start = None
         if start is not None:
             intervals.append((start, 1.0))
         return intervals
+
+    def is_covered(self, theta):
+        return self.robot.sensor_envelope.contains(self.poi.position, self.path.get_position(theta))
+
+    def find_boundary(self, lo, hi, tol=1e-10):
+        '''Bisect for the θ in [lo, hi] where coverage switches. Snapping endpoints to the sample grid biases
+        τ(q) by up to one sample spacing per interval, which can exceed the LP's stability margin.'''
+        covered_lo = self.is_covered(lo)
+        while hi - lo > tol:
+            mid = (lo + hi) / 2
+            if self.is_covered(mid) == covered_lo:
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) / 2
 
     def merge_intervals(self):
         '''Join the interval ending at θ=1 with the one starting at θ=0 (they are one interval on the loop).'''
@@ -309,7 +326,7 @@ class SteadyStateUpperBound():
 
 class OptimizingLP():
     '''The steady state linear program for minimizing the steady state field with a speed controller.'''
-    def __init__(self, path: Path, robot: Robot, pois: list, basis_functions: list, v_min, v_max, eps=1e-6):
+    def __init__(self, path: Path, robot: Robot, pois: list, basis_functions: list, v_min, v_max, eps=1e-3):
         self.path = path
         self.robot = robot
         self.pois = pois
@@ -338,7 +355,12 @@ class OptimizingLP():
         for i in range(self.num_pois):
             for X_k_b in self.X_matrices[i]:
                 A_ub.append(np.hstack([X_k_b, -1]))  # -V
-                b_ub.append(-self.eps)
+                b_ub.append(0)
+
+        # Stability: Σ αⱼ K(qᵢ,βⱼ) ≥ eps  →  -Σ αⱼ K(qᵢ,βⱼ) ≤ -eps
+        for K_i in self.K_matrix:
+            A_ub.append(np.hstack([-K_i, 0]))
+            b_ub.append(-self.eps)
 
         A_ub = np.array(A_ub)
         b_ub = np.array(b_ub)
@@ -355,31 +377,244 @@ class OptimizingLP():
         if res.success:
             alpha = res.x[:-1]
             V = res.x[-1]
-            if self.K_matrix @ alpha <= 0:
+            if np.any(self.K_matrix @ alpha <= 0):
                 raise ValueError("Linear program did not find a stabilizing solution: K @ α <= 0")
             return alpha, V  # return α and V
         else:
             raise ValueError("Linear program did not converge: " + res.message)
 
+class PersistentMonitoringSimulation():
+    '''Ties the pieces together for one persistent task (𝓡, γ, Q, p, c):
+    builds the rectangular basis, solves the Theorem III.7 LP for the optimal speed controller,
+    simulates the accumulation function Z(q, t) under that controller, and plots the results.
+
+    Typical use:
+        sim = PersistentMonitoringSimulation(path, robot, pois, num_basis_functions=10, v_min=0.1, v_max=1.0)
+        sim.solve()
+        sim.run(num_cycles=10)
+        sim.plot_accumulation(poi_index=0)
+    '''
+
+    def __init__(self, path: Path, robot: Robot, pois: list, num_basis_functions: int, v_min, v_max, eps=1e-3,
+                 name=None, output_dir='.'):
+        '''name identifies this simulation in plot titles, window titles and saved filenames. If omitted, a name is
+        generated from the parameters plus a short random suffix, so simulations run concurrently (even in separate
+        processes writing to the same output_dir) never overwrite each other's plots.'''
+        self.path = path
+        self.robot = robot
+        self.pois = pois
+        self.n = num_basis_functions
+        self.v_min = v_min
+        self.v_max = v_max
+        self.eps = eps
+        self.name = name if name is not None else f"n{num_basis_functions}_m{len(pois)}_{uuid.uuid4().hex[:6]}"
+        self.output_dir = output_dir
+        # Bind j and n positionally so each basis function is called as beta(theta)
+        self.basis_functions = [partial(basis_function, j, self.n) for j in range(1, self.n + 1)]
+
+        # Filled in by solve()
+        self.lp = None
+        self.alpha = None
+        self.V = None
+        self.speed_controller = None
+
+        # Filled in by run()
+        self.times = None      # (num_steps,)
+        self.Z = None          # (num_steps, m): Z(q_i, t) for every point
+        self.covered = None    # (num_steps, m): whether q_i is inside the sensor envelope
+        self.num_cycles = None
+
+    # ---- optimization --------------------------------------------------------------------------------------
+
+    def solve(self):
+        '''Solve the Theorem III.7 LP and build the resulting speed controller.'''
+        self.lp = OptimizingLP(self.path, self.robot, self.pois, self.basis_functions,
+                               v_min=self.v_min, v_max=self.v_max, eps=self.eps)
+        self.alpha, self.V = self.lp.solve()
+        self.speed_controller = SpeedController(self.basis_functions, self.alpha, self.v_min, self.v_max)
+        return self.alpha, self.V
+
+    @property
+    def cycle_time(self):
+        '''T = ∫ 1/v(θ) dθ = Σ α_j / n for the rectangular basis (eq. 2).'''
+        self._require_solved()
+        return float(np.sum(self.alpha)) / self.n
+
+    def predicted_max(self, poi_index):
+        '''LP-predicted steady-state max for one point (Lemma III.6): max_{k,b} X_{k,b}(q) = max over rows of row @ α.'''
+        self._require_solved()
+        return max(row @ self.alpha for row in self.lp.X_matrices[poi_index])
+
+    # ---- simulation ----------------------------------------------------------------------------------------
+
+    def run(self, num_cycles=10, steps_per_cycle=20000, theta_0=0.0):
+        '''Simulate Z(q, t) for every point, starting from θ = theta_0 and Z(q, 0) = 0, for num_cycles laps.
+
+        steps_per_cycle must be fine enough that timing errors at coverage boundaries (about c·dt per crossing)
+        stay well below the stability margin; 20000 is enough for the example in main().'''
+        self._require_solved()
+        dt = self.cycle_time / steps_per_cycle
+
+        # Simulate on a fresh robot so self.robot's state is left untouched
+        sim_robot = Robot(self.robot.sensor_envelope, position=self.path.get_position(theta_0))
+        sim_robot.theta = theta_0
+        field = AccumulationFunction(initial_value=0, Q=self.pois)
+
+        num_steps = num_cycles * steps_per_cycle
+        self.times = np.arange(num_steps) * dt
+        self.Z = np.zeros((num_steps, len(self.pois)))
+        self.covered = np.zeros((num_steps, len(self.pois)), dtype=bool)
+        for step in range(num_steps):
+            self.Z[step] = field.values
+            self.covered[step] = [sim_robot.sensor_envelope.contains(q.position, sim_robot.position) for q in self.pois]
+            field.update(sim_robot, dt)
+            sim_robot.update_position(self.speed_controller.get_speed(sim_robot.theta), self.path, dt)
+        self.num_cycles = num_cycles
+        return self.times, self.Z
+
+    def simulated_max(self, poi_index, last_cycles=1):
+        '''Largest simulated Z for one point over the final last_cycles laps (i.e. after transients).'''
+        self._require_run()
+        start = self.times[-1] - last_cycles * self.cycle_time
+        return self.Z[self.times >= start, poi_index].max()
+
+    # ---- plotting ------------------------------------------------------------------------------------------
+
+    @property
+    def label(self):
+        '''One-line description of this simulation's parameters, shown under each plot title.'''
+        return (f"{self.name}  |  n = {self.n}, m = {len(self.pois)}, r = {self.robot.sensor_envelope.radius}, "
+                f"v ∈ [{self.v_min}, {self.v_max}], eps = {self.eps}")
+
+    def plot_path(self, theta_robot=0.0, num_points=1000, save=True, show=True):
+        '''Plot the path, the points of interest, and the robot with its sensor envelope at θ = theta_robot.'''
+        self._new_figure('Robot Path')
+        path_points = self.path.get_position(np.linspace(0, 1, num_points))
+        plt.plot(path_points[:, 0], path_points[:, 1], label='Path')
+        plt.scatter(*zip(*[poi.position for poi in self.pois]), color='red', label='Points of Interest')
+        robot_position = self.path.get_position(theta_robot)
+        plt.scatter(*robot_position, color='blue', label='Robot Position')
+        circle = plt.Circle(robot_position, self.robot.sensor_envelope.radius, color='blue', fill=False,
+                            linestyle='--', label='Sensor Envelope')
+        plt.gca().add_patch(circle)  # add_patch so the axis limits include the circle
+        plt.axis('equal')
+        self._title('Robot Path and Points of Interest')
+        plt.xlabel('X')
+        plt.ylabel('Y')
+        plt.legend()
+        self._finish_plot('robot_path', save, show)
+
+    def plot_speed_controller(self, num_points=1000, save=True, show=True):
+        '''Plot the optimal speed v(θ) along the path.'''
+        self._require_solved()
+        self._new_figure('Speed Controller')
+        theta_samples = np.linspace(0, 1, num_points)
+        plt.plot(theta_samples, [self.speed_controller.get_speed(theta) for theta in theta_samples])
+        self._title('Speed Controller')
+        plt.xlabel('Normalized Arc-Length Parameter θ')
+        plt.ylabel('Speed v(θ)')
+        plt.grid()
+        self._finish_plot('speed_controller', save, show)
+
+    def plot_accumulation(self, poi_index, show_prediction=True, save=True, show=True):
+        '''Plot the simulated Z(q, t) for pois[poi_index]; run() is called with defaults if it has not been.
+        Times when the point is inside the sensor envelope are shaded, and the LP's steady-state bound is dashed.'''
+        if self.Z is None:
+            self.run()
+        poi = self.pois[poi_index]
+        self._new_figure(f'Accumulation, point {poi_index}')
+        plt.plot(self.times, self.Z[:, poi_index], label=f'Z(q, t) at q = {poi.position}')
+        plt.fill_between(self.times, 0, 1, where=self.covered[:, poi_index], transform=plt.gca().get_xaxis_transform(),
+                         color='green', alpha=0.15, label='q inside sensor envelope')
+        if show_prediction:
+            H = self.predicted_max(poi_index)
+            plt.axhline(H, color='red', linestyle='--', label=f'LP steady-state max = {H:.3f}')
+        for k in range(1, self.num_cycles):
+            plt.axvline(k * self.cycle_time, color='gray', linewidth=0.5)  # cycle boundaries
+        self._title(f'Accumulation Function (p = {poi.production_function}, c = {poi.consumption_function})')
+        plt.xlabel('Time t')
+        plt.ylabel('Z(q, t)')
+        plt.legend()
+        plt.grid()
+        self._finish_plot(f'accumulation_poi_{poi_index}', save, show)
+
+    # ---- helpers -------------------------------------------------------------------------------------------
+
+    def _require_solved(self):
+        if self.alpha is None:
+            raise RuntimeError("Call solve() first.")
+
+    def _require_run(self):
+        if self.Z is None:
+            raise RuntimeError("Call run() first.")
+
+    def _new_figure(self, plot_name):
+        '''New figure whose window title names this simulation, so open windows from different sims can be told apart.'''
+        fig = plt.figure()
+        if fig.canvas.manager is not None:
+            fig.canvas.manager.set_window_title(f'{self.name}: {plot_name}')
+        return fig
+
+    def _title(self, title):
+        '''Plot title with this simulation's name and parameters underneath.'''
+        plt.title(f'{title}\n{self.label}', fontsize=10)
+
+    def _finish_plot(self, plot_name, save, show):
+        '''Save as <output_dir>/<name>_<plot_name>.png and/or show the figure.'''
+        if save:
+            os.makedirs(self.output_dir, exist_ok=True)
+            os.makedirs(os.path.join(self.output_dir, 'reading_week'), exist_ok=True)
+            plt.tight_layout()
+            plt.savefig(os.path.join(self.output_dir, 'reading_week', f'{self.name}_{plot_name}.png'))
+        if show:
+            plt.show()
+
+
 def main():
-    # Example usage of the classes defined above
     path = Path(lemniscate)
-    sensor_envelope = Envelope(radius=0.5)
-    robot = Robot(sensor_envelope=sensor_envelope, position=path.get_position(0))
-    
+    robot = Robot(sensor_envelope=Envelope(radius=0.5), position=path.get_position(0))
     pois = [
-        PointOfInterest(position=(0.5, 0.5), production_function=1.0, consumption_function=2.0),
-        PointOfInterest(position=(-0.5, -0.5), production_function=1.5, consumption_function=3.0)
+        PointOfInterest(position=(0.5, 0.5), production_function=1.0, consumption_function=4.0),
+        PointOfInterest(position=(-0.5, -0.5), production_function=1.5, consumption_function=6.0),
+        PointOfInterest(position=(0.0, 0.0), production_function=1.5, consumption_function=6.0),
+        PointOfInterest(position=(0.5, -0.5), production_function=1.0, consumption_function=4.0)
     ]
-    
-    basis_functions = [partial(basis_function, j=j, n=10) for j in range(1, 11)]
-    
-    stability_condition = StabilityCondition(path, robot, pois, basis_functions)
-    optimizing_lp = OptimizingLP(stability_condition, v_min=0.1, v_max=1.0)
-    
-    alpha, V = optimizing_lp.solve()
+
+    sim = PersistentMonitoringSimulation(path, robot, pois, num_basis_functions=150, v_min=0.1, v_max=1.0)
+    alpha, V = sim.solve()
     print("Optimal coefficients (α):", alpha)
     print("Optimal V:", V)
+
+    sim.run(num_cycles=10)
+    for i in range(len(pois)):
+        print(f"Point {i}: LP-predicted max = {sim.predicted_max(i):.4f}, simulated max (last cycle) = {sim.simulated_max(i):.4f}")
+
+    sim.plot_path(theta_robot=0.25)
+    sim.plot_speed_controller()
+    sim.plot_accumulation(poi_index=0)
+
+    # Path needs the curve as a function of t, so fix the shape parameters with partial instead of calling lemniscate
+    path2 = Path(partial(lemniscate, cx=5.0, cy=5.0, a=2.5, b=2.5, c=4.0, d=1.0))
+    robot2 = Robot(sensor_envelope=Envelope(radius=2.5), position=path2.get_position(0))
+    pois2 = [
+        PointOfInterest(position=(3.0, 4.0), production_function=1.5, consumption_function=6.0),
+        PointOfInterest(position=(2.0, 7.0), production_function=2.0, consumption_function=8.0),
+        PointOfInterest(position=(7.0, 5.0), production_function=1.2, consumption_function=5.0),
+        PointOfInterest(position=(9.0, 7.0), production_function=1.8, consumption_function=7.0)
+    ]
+
+    sim2 = PersistentMonitoringSimulation(path2, robot2, pois2, num_basis_functions=200, v_min=0.1, v_max=1.0)
+    alpha2, V2 = sim2.solve()
+    print("Optimal coefficients (α) for second simulation:", alpha2)
+    print("Optimal V for second simulation:", V2)
+
+    sim2.run(num_cycles=10)
+    for i in range(len(pois2)):
+        print(f"Point {i}: LP-predicted max = {sim2.predicted_max(i):.4f}, simulated max (last cycle) = {sim2.simulated_max(i):.4f}")
+
+    sim2.plot_path(theta_robot=0.667)
+    sim2.plot_speed_controller()
+    sim2.plot_accumulation(poi_index=0)
 
 if __name__ == "__main__":
     main()
