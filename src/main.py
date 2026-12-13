@@ -5,6 +5,7 @@ import matplotlib.pyplot as plt
 
 from occupancy import BeliefGrid
 from sensor import Sensor, bresenham
+from robot import Robot
 
 
 
@@ -47,8 +48,6 @@ class Map():
                         G.add_edge((r, c), (nr, nc), weight=w)
         return G
 
-
-
     def demo(self, img_path, radius=25, steps=40, seed=14):
         """Random-walk a robot on free cells, scanning each step, then plot truth vs. belief."""
         rng = np.random.default_rng(seed)
@@ -78,7 +77,7 @@ class Map():
         axes[0].set_title("True map")
         axes[1].imshow(1 - belief.prob(), cmap="gray", vmin=0, vmax=1)
         axes[1].set_title("Belief (gray = p 0.5)")
-        axes[2].imshow(belief.frontier(), cmap="viridis")
+        axes[2].imshow(belief.frontier_cells(), cmap="viridis")
         axes[2].set_title("Frontier cells")
         pr, pc = zip(*path)
         for ax in axes[:2]:
@@ -92,6 +91,6 @@ class Map():
 if __name__ == "__main__":
     import glob, os
     maps = sorted(glob.glob(os.path.join(os.path.dirname(__file__), "sample maps", "*.png")))
-    robot = Robot()
-    robot.demo(maps[0])
+    map = Map(maps[0])
+
     plt.show()
