@@ -125,8 +125,17 @@ class BeliefGrid:
     def occupied(self, thresh=0.8):
         return self.prob() > thresh
 
+    def entropy(self):
+        """Shannon entropy of each cell in bits: 1 for p = 0.5, ~0 for a known cell.
+
+        Summed over the cells a scan would observe, this is the expected
+        information gain of that scan.
+        """
+        p = np.clip(self.prob(), 1e-12, 1 - 1e-12)
+        return -(p * np.log2(p) + (1 - p) * np.log2(1 - p))
+
     def to_graph(self, free_thresh=0.2, occ_thresh=0.8, allow_unknown=False,
-                 unknown_cost=1.0, include=()):
+                 unknown_cost=1.0, include=(), cost=None):
         """Build an 8-connected nx.Graph over the traversable cells.
 
         Nodes are (row, col) tuples of Python ints. Edges are weighted by step
@@ -140,6 +149,10 @@ class BeliefGrid:
                        known-free. Values > 1 make paths prefer known space.
         include:       extra (row, col) cells to treat as traversable, e.g. a
                        frontier goal, which is unknown by definition.
+        cost:          optional per-cell terrain cost array. Edge weights then
+                       follow the energy model in battery.py:
+                       length * (cost[u] + cost[v]) / 2. None = all ones, so
+                       weight is distance.
         """
         free = self.free(free_thresh)
         passable = ~self.occupied(occ_thresh) if allow_unknown else free.copy()
@@ -163,7 +176,10 @@ class BeliefGrid:
             r, c = np.nonzero(ok)
             r, c = r + rs.start, c + cs.start
             known = free[r, c] & free[r + dr, c + dc]
-            w = np.where(known, step, step * unknown_cost)
+            w = np.full(r.shape, step)
+            if cost is not None:
+                w = w * (cost[r, c] + cost[r + dr, c + dc]) / 2.0
+            w = np.where(known, w, w * unknown_cost)
             G.add_weighted_edges_from(zip(
                 zip(r.tolist(), c.tolist()),
                 zip((r + dr).tolist(), (c + dc).tolist()),
