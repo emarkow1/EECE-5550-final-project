@@ -5,11 +5,21 @@ import matplotlib.pyplot as plt
 
 from occupancy import BeliefGrid
 from sensor import Sensor, bresenham
+from stations import load_stations, random_stations, plot_stations
 
 
 def load_map(img_path, threshold=128):
     """Load a grayscale map image as a bool array, True = free."""
     return np.array(Image.open(img_path).convert("L")) > threshold
+
+
+def downsample(truth, k):
+    """Shrink a map by a factor k. A cell is free only if every pixel in its k x k block
+    is free, so walls are never lost (they can only get slightly thicker)."""
+    if k == 1:
+        return truth
+    H, W = truth.shape[0] // k * k, truth.shape[1] // k * k
+    return truth[:H, :W].reshape(H // k, k, W // k, k).all(axis=(1, 3))
 
 
 def build_unknown_map(truth, **kwargs):
@@ -38,15 +48,26 @@ def build_graph(img_path, threshold=128):
     return G
 
 
+def get_stations(img_path, truth, n_default=2, seed=0):
+    """Charging stations for this map: the saved set points from stations.json,
+    or n_default random free cells (with a hint to save real ones) if none are saved."""
+    stations = load_stations(img_path, truth)
+    if not stations:
+        stations = random_stations(truth, n_default, rng=seed, min_sep=min(truth.shape) // 4)
+        print(f"no saved stations for this map; using random ones {stations}. "
+              f"Place your own with: python stations.py pick \"{img_path}\"")
+    return stations
+
+
 def demo(img_path, radius=25, steps=40, seed=14):
-    """Random-walk a robot on free cells, scanning each step, then plot truth vs. belief."""
+    """Random-walk a robot from charging station S0, scanning each step, then plot truth vs. belief."""
     rng = np.random.default_rng(seed)
     truth = load_map(img_path)
     belief = build_unknown_map(truth)
     sensor = Sensor.disk(radius)
+    stations = get_stations(img_path, truth)
 
-    free_cells = np.argwhere(truth)
-    pos = tuple(free_cells[rng.integers(len(free_cells))])
+    pos = stations[0]  # the robot starts docked at the first station
     path = [pos]
     moves = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
     for _ in range(steps):
@@ -73,9 +94,10 @@ def demo(img_path, radius=25, steps=40, seed=14):
     for ax in axes[:2]:
         ax.plot(pc, pr, "r-", lw=1)
     for ax in axes:
+        plot_stations(ax, stations)
         ax.axis("off")
     plt.tight_layout()
-    return fig, belief
+    return fig, belief, stations
 
 
 if __name__ == "__main__":
