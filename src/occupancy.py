@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 import networkx as nx
 import numpy as np
+import matplotlib.pyplot as plt
 
 _NEIGHBORS8 = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
 # Half of the 8-neighborhood, as (dr, dc, step length). The graph is
@@ -199,3 +200,46 @@ class BeliefGrid:
             out.append(Frontier(k, cells, tuple(centroid), tuple(int(v) for v in goal)))
         out.sort(key=lambda f: f.size, reverse=True)
         return out
+
+    def plot(self, ax=None, frontiers=None, min_size=1, robot_pos=None, path=None,
+             show_goals=True, title=None):
+        """Draw the belief with each frontier overlaid in its own color.
+
+        ax:        matplotlib Axes to draw on; a new figure is made if None.
+        frontiers: list of Frontier to draw; computed with min_size if None.
+        robot_pos: optional (row, col) drawn as a red dot.
+        path:      optional list of (row, col) cells drawn as a red line.
+        show_goals: mark each frontier's goal cell with an x.
+
+        Returns the Axes.
+        """
+        if ax is None:
+            _, ax = plt.subplots(figsize=(7, 7))
+        if frontiers is None:
+            frontiers = self.frontiers(min_size=min_size)
+
+        # Belief: white = free, black = occupied, gray = unknown.
+        ax.imshow(1 - self.prob(), cmap="gray", vmin=0, vmax=1, interpolation="nearest")
+
+        colors = plt.get_cmap("tab10")
+        for i, f in enumerate(frontiers):
+            color = colors(i % 10)
+            ax.scatter(f.cells[:, 1], f.cells[:, 0], s=2, color=color, marker="s",
+                       linewidths=0, label=f"frontier {i} ({f.size} cells)")
+            if show_goals:
+                ax.scatter(f.goal[1], f.goal[0], s=60, color=color, marker="x", linewidths=2)
+
+        if path:
+            pr, pc = zip(*path)
+            ax.plot(pc, pr, "r-", lw=1.5, label="path")
+        if robot_pos is not None:
+            ax.scatter(robot_pos[1], robot_pos[0], s=40, color="red", zorder=5, label="robot")
+
+        ax.set_title(title or f"Belief with {len(frontiers)} frontier(s)")
+        ax.axis("off")
+        if frontiers or path or robot_pos is not None:
+            leg = ax.legend(loc="upper right", fontsize="small")
+            # Frontier cells are drawn tiny; enlarge only their legend swatches.
+            for h in leg.legend_handles[:len(frontiers)]:
+                h.set_sizes([30])
+        return ax
