@@ -9,7 +9,9 @@ Run:
     python explore_demo.py                                  # nearest frontier, opens a window
     python explore_demo.py --strategy max_info_gain --capacity 300
     python explore_demo.py --terrain patches --strategy lowest_energy
-    python explore_demo.py --strategy all                   # compare all three side by side
+    python explore_demo.py --strategy all                   # animate all three side by side
+    python explore_demo.py --strategy all --save all.gif    # ... saved as a GIF
+    python explore_demo.py --strategy all --save all.png    # still figure of the final maps
     python explore_demo.py --save explore.gif               # save a GIF for slides
 """
 import argparse
@@ -22,10 +24,18 @@ from matplotlib.animation import FuncAnimation, PillowWriter
 from matplotlib.patches import Rectangle
 
 from battery import Battery
+from occupancy import _dilate8
 from main import build_unknown_map, downsample, get_stations, load_map
 from robot import STRATEGIES, Robot
 from sensor import Sensor
 from stations import nearest_free, plot_stations
+
+# Frontier colors, skipping the ones the animation already uses (red trail,
+# magenta target, green stations, blue robot).
+FRONTIER_COLORS = np.array([
+    (1.00, 0.55, 0.00), (0.58, 0.40, 0.74), (0.00, 0.80, 0.85), (0.74, 0.74, 0.13),
+    (0.55, 0.34, 0.29), (0.97, 0.51, 0.75), (1.00, 0.84, 0.00), (0.10, 0.55, 0.55),
+])
 
 LABELS = {"nearest": "Nearest frontier", "lowest_energy": "Lowest energy",
           "max_info_gain": "Highest information gain"}
@@ -71,14 +81,17 @@ def simulate(truth, stations, strategy="nearest", cost=None, radius=8, capacity=
     robot.move(robot.position, truth)  # first scan, still docked
     frames = []
     count = {"moves": 0}
+    # Frontiers can drift about one cell per cell moved between frames.
+    colors = FrontierColors(tol=cells_per_frame + 2)
+    n_free = truth.sum()
 
     def snap(mode):
         b = robot.belief
         frames.append(dict(
             pos=robot.position, n_trail=len(robot.trail), level=robot.battery.fraction,
             mode=mode, energy=robot.stats["energy"], recharges=robot.stats["recharges"],
-            belief=(b.prob() * 255).astype(np.uint8), frontier=b.frontier_cells(),
-            target=robot.target))
+            belief=(b.prob() * 255).astype(np.uint8), frontiers=colors(b.frontiers(min_size=min_size), b.shape),
+            target=robot.target, explored=float((b.free() & truth).sum() / n_free)))
 
     def on_move(rb, mode):
         count["moves"] += 1
@@ -104,12 +117,111 @@ def simulate(truth, stations, strategy="nearest", cost=None, radius=8, capacity=
     return robot, stats, frames
 
 
+class FrontierColors:
+    """Gives each frontier a color that stays the same from frame to frame.
+
+    Each call matches the current frontiers to the previous frame's by
+    overlap. Frontiers drift as the robot scans, so each one is first widened
+    by tol cells. A frontier keeps the color of the old frontier it overlaps
+    most. When one splits, the bigger overlap keeps the color; when two merge,
+    the result keeps the color of the one it overlaps most. A new frontier
+    gets a color no current frontier is using.
+    """
+
+    def __init__(self, n_colors=len(FRONTIER_COLORS), tol=4):
+        self.n_colors = n_colors
+        self.tol = tol
+        self.prev = None   # last label image
+        self.next = 0      # where to start looking for a fresh color
+
+    def __call__(self, frontiers, shape):
+        """uint8 image: 0 off the frontiers, otherwise 1 + the frontier's color index."""
+        # (overlap, frontier index, color) for every old color near each frontier.
+        claims = []
+        for i, f in enumerate(frontiers):
+            if self.prev is None:
+                break
+            near = np.zeros(shape, dtype=bool)
+            near[f.cells[:, 0], f.cells[:, 1]] = True
+            for _ in range(self.tol):
+                near = _dilate8(near)
+            labels, counts = np.unique(self.prev[near], return_counts=True)
+            claims += [(int(n), i, int(l) - 1) for l, n in zip(labels, counts) if l]
+
+        # Strongest overlaps get first pick; each frontier and color is used once.
+        color = {}
+        used = set()
+        for _, i, c in sorted(claims, key=lambda t: (-t[0], t[1])):
+            if i not in color and c not in used:
+                color[i] = c
+                used.add(c)
+        for i in range(len(frontiers)):
+            if i not in color:
+                c = self._fresh(used)
+                color[i] = c
+                used.add(c)
+
+        out = np.zeros(shape, dtype=np.uint8)
+        for i, f in enumerate(frontiers):
+            out[f.cells[:, 0], f.cells[:, 1]] = 1 + color[i]
+        self.prev = out
+        return out
+
+    def _fresh(self, used):
+        """Next color not in used, cycling so recently freed colors come last.
+        If every color is taken, reuse one."""
+        for k in range(self.n_colors):
+            c = (self.next + k) % self.n_colors
+            if c not in used:
+                break
+        else:
+            c = self.next % self.n_colors
+        self.next = c + 1
+        return c
+
+
 def _draw_terrain(ax, truth, cost):
     """True map, with rough terrain tinted orange when there is a cost map."""
     ax.imshow(truth, cmap="gray")
     if cost is not None and np.any(cost != 1):
         tint = np.ma.masked_where((cost == 1) | ~truth, cost)
         ax.imshow(tint, cmap="Oranges", alpha=0.6, vmin=1, vmax=cost.max())
+
+
+def _battery_color(level):
+    return "limegreen" if level > 0.5 else "orange" if level > 0.2 else "red"
+
+
+class _BeliefPanel:
+    """The robot's map on one axis: belief, frontiers in their colors, the
+    route so far, the robot, its stations and its current target."""
+
+    def __init__(self, ax, truth, stations, trail, first_frame):
+        self.trail = np.array(trail)
+        self.belief_img = ax.imshow(255 - first_frame["belief"], cmap="gray", vmin=0, vmax=255)
+        self.overlay = np.zeros(truth.shape + (4,))
+        self.frontier_img = ax.imshow(self.overlay)
+        # Lookup from frontier label to RGBA: label 0 is transparent.
+        self.palette = np.zeros((len(FRONTIER_COLORS) + 1, 4))
+        self.palette[1:, :3] = FRONTIER_COLORS
+        self.palette[1:, 3] = 1.0
+        plot_stations(ax, stations)
+        self.line, = ax.plot([], [], "r-", lw=1)
+        self.dot, = ax.plot([], [], "o", ms=8, mfc="dodgerblue", mec="black", zorder=7)
+        self.target, = ax.plot([], [], "x", color="magenta", ms=10, mew=2.5, zorder=8)
+        ax.axis("off")
+
+    def update(self, f):
+        n = f["n_trail"]
+        self.belief_img.set_data(255 - f["belief"])
+        self.overlay[:] = self.palette[f["frontiers"]]
+        self.frontier_img.set_data(self.overlay)
+        self.line.set_data(self.trail[:n, 1], self.trail[:n, 0])
+        self.dot.set_data([f["pos"][1]], [f["pos"][0]])
+        if f["target"] is not None and f["mode"] == "Exploring":
+            self.target.set_data([f["target"][1]], [f["target"][0]])
+        else:
+            self.target.set_data([], [])
 
 
 def animate(truth, stations, robot, frames, strategy, cost=None, interval=60):
@@ -120,21 +232,17 @@ def animate(truth, stations, robot, frames, strategy, cost=None, interval=60):
     ax_t, ax_b, ax_bat = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[0, 2])
     ax_h = fig.add_subplot(gs[1, :])
 
+    # True map, with the route and robot drawn on it too.
     tr = np.array(robot.trail)
     _draw_terrain(ax_t, truth, cost)
     ax_t.set_title("True map" + (" (orange = rough terrain)" if cost is not None else ""))
-    belief_img = ax_b.imshow(255 - frames[0]["belief"], cmap="gray", vmin=0, vmax=255)
-    # Frontier cells as a cyan overlay; transparent everywhere else.
-    overlay = np.zeros(truth.shape + (4,))
-    frontier_img = ax_b.imshow(overlay)
-    ax_b.set_title("Robot's map (cyan = frontiers, x = target)")
-    path_lines, robots = [], []
-    for ax in (ax_t, ax_b):
-        plot_stations(ax, stations)
-        path_lines.append(ax.plot([], [], "r-", lw=1)[0])
-        robots.append(ax.plot([], [], "o", ms=8, mfc="dodgerblue", mec="black", zorder=7)[0])
-        ax.axis("off")
-    target_mark, = ax_b.plot([], [], "x", color="magenta", ms=10, mew=2.5, zorder=8)
+    plot_stations(ax_t, stations)
+    true_line, = ax_t.plot([], [], "r-", lw=1)
+    true_dot, = ax_t.plot([], [], "o", ms=8, mfc="dodgerblue", mec="black", zorder=7)
+    ax_t.axis("off")
+
+    panel = _BeliefPanel(ax_b, truth, stations, robot.trail, frames[0])
+    ax_b.set_title("Robot's map (colors = frontiers, x = target)")
 
     # Battery gauge
     ax_bat.set_xlim(0, 1)
@@ -158,25 +266,14 @@ def animate(truth, stations, robot, frames, strategy, cost=None, interval=60):
 
     status = fig.suptitle("", fontsize=13)
 
-    def color(level):
-        return "limegreen" if level > 0.5 else "orange" if level > 0.2 else "red"
-
     def update(i):
         f = frames[i]
         n = f["n_trail"]
-        belief_img.set_data(255 - f["belief"])
-        overlay[:] = 0
-        overlay[f["frontier"]] = (0.0, 0.85, 1.0, 1.0)
-        frontier_img.set_data(overlay)
-        for line, dot in zip(path_lines, robots):
-            line.set_data(tr[:n, 1], tr[:n, 0])
-            dot.set_data([f["pos"][1]], [f["pos"][0]])
-        if f["target"] is not None and f["mode"] == "Exploring":
-            target_mark.set_data([f["target"][1]], [f["target"][0]])
-        else:
-            target_mark.set_data([], [])
+        panel.update(f)
+        true_line.set_data(tr[:n, 1], tr[:n, 0])
+        true_dot.set_data([f["pos"][1]], [f["pos"][0]])
         fill.set_height(f["level"])
-        fill.set_color(color(f["level"]))
+        fill.set_color(_battery_color(f["level"]))
         pct.set_text(f"{f['level'] * 100:.0f}%")
         hist.set_data(E[:i + 1], L[:i + 1])
         status.set_text(f"{LABELS[strategy]}   |   {f['mode']}   |   energy used {f['energy']:.0f}"
@@ -187,24 +284,26 @@ def animate(truth, stations, robot, frames, strategy, cost=None, interval=60):
     return fig, anim
 
 
-def compare(truth, stations, cost=None, **kwargs):
-    """Run every strategy on the same map; print a table and plot the final maps."""
-    results = {}
-    for s in STRATEGIES:
-        robot, stats, _ = simulate(truth, stations, s, cost=cost, record=False, **kwargs)
-        results[s] = (robot, stats)
-
+def run_all(truth, stations, cost=None, record=False, **kwargs):
+    """Run every strategy on the same map and print a comparison table.
+    Returns {strategy: (robot, stats, frames)}; frames is empty unless record."""
+    results = {s: simulate(truth, stations, s, cost=cost, record=record, **kwargs)
+               for s in STRATEGIES}
     print(f"\n{'strategy':16s}{'explored':>10s}{'distance':>10s}{'energy':>10s}"
           f"{'recharges':>11s}{'trips':>7s}")
-    for s, (_, st) in results.items():
+    for s, (_, st, _) in results.items():
         print(f"{s:16s}{st['explored'] * 100:9.0f}%{st['distance']:10.0f}{st['energy']:10.0f}"
               f"{st['recharges']:11d}{st['frontiers_visited']:7d}")
+    return results
 
-    fig, axes = plt.subplots(1, len(STRATEGIES) + 1, figsize=(4.2 * (len(STRATEGIES) + 1), 4.8))
+
+def plot_final(truth, stations, results, cost=None):
+    """Still figure: the true map next to each strategy's final map and route."""
+    fig, axes = plt.subplots(1, len(results) + 1, figsize=(4.2 * (len(results) + 1), 4.8))
     _draw_terrain(axes[0], truth, cost)
     axes[0].set_title("True map")
     plot_stations(axes[0], stations)
-    for ax, (s, (robot, st)) in zip(axes[1:], results.items()):
+    for ax, (s, (robot, st, _)) in zip(axes[1:], results.items()):
         ax.imshow(1 - robot.belief.prob(), cmap="gray", vmin=0, vmax=1)
         tr = np.array(robot.trail)
         ax.plot(tr[:, 1], tr[:, 0], "r-", lw=0.6)
@@ -215,7 +314,68 @@ def compare(truth, stations, cost=None, **kwargs):
         ax.axis("off")
     fig.suptitle(f"Battery capacity {next(iter(results.values()))[1]['capacity']:.0f}")
     fig.tight_layout(rect=(0, 0, 1, 0.94))  # leave room for the suptitle
-    return fig, results
+    return fig
+
+
+def animate_compare(truth, stations, results, cost=None, interval=60):
+    """Animate every strategy side by side on a shared clock.
+
+    One frame is the same amount of driving (cells_per_frame cells) or
+    charging for every robot, so the panels show who gets where first. A run
+    that finishes early holds its last frame. Below the maps, explored
+    fraction is plotted against energy used for each strategy.
+    """
+    runs = list(results.items())
+    n = len(runs)
+    fig = plt.figure(figsize=(4.2 * (n + 1), 6.4))
+    gs = fig.add_gridspec(2, n + 1, height_ratios=[3, 1.2], hspace=0.28, wspace=0.08,
+                          top=0.84, bottom=0.09, left=0.04, right=0.98)
+
+    ax_t = fig.add_subplot(gs[0, 0])
+    _draw_terrain(ax_t, truth, cost)
+    plot_stations(ax_t, stations)
+    ax_t.set_title("True map" + ("\n(orange = rough terrain)" if cost is not None else ""))
+    ax_t.axis("off")
+
+    panels, titles = [], []
+    for k, (s, (robot, _, frames)) in enumerate(runs):
+        ax = fig.add_subplot(gs[0, k + 1])
+        panels.append(_BeliefPanel(ax, truth, stations, robot.trail, frames[0]))
+        titles.append(ax.set_title("", fontsize=10))
+
+    ax_h = fig.add_subplot(gs[1, :])
+    e_max = max(fr[-1]["energy"] for _, (_, _, fr) in runs)
+    ax_h.set_xlim(0, max(e_max, 1))
+    ax_h.set_ylim(0, 105)
+    ax_h.set_xlabel("Energy used")
+    ax_h.set_ylabel("Explored %")
+    ax_h.grid(alpha=0.3)
+    curves = []
+    for (s, (_, _, frames)), c in zip(runs, ("tab:blue", "tab:orange", "tab:purple", "tab:green")):
+        E = np.array([f["energy"] for f in frames])
+        X = np.array([f["explored"] for f in frames]) * 100
+        line, = ax_h.plot([], [], color=c, lw=2, label=LABELS[s])
+        curves.append((line, E, X))
+    ax_h.legend(loc="lower right")
+    cap = runs[0][1][1]["capacity"]
+    fig.suptitle(f"Battery capacity {cap:.0f}", fontsize=13)
+
+    n_frames = max(len(fr) for _, (_, _, fr) in runs)
+
+    def update(i):
+        for (s, (_, _, frames)), panel, title, (line, E, X) in zip(runs, panels, titles, curves):
+            j = min(i, len(frames) - 1)
+            f = frames[j]
+            panel.update(f)
+            title.set_text(f"{LABELS[s]}\n{f['mode'].split(':')[0]}  |  battery {f['level'] * 100:.0f}%\n"
+                           f"energy {f['energy']:.0f}  |  explored {f['explored'] * 100:.0f}%  |  "
+                           f"recharges {f['recharges']}")
+            title.set_color(_battery_color(f["level"]) if f["level"] <= 0.2 else "black")
+            line.set_data(E[:j + 1], X[:j + 1])
+        return []
+
+    anim = FuncAnimation(fig, update, frames=n_frames, interval=interval, repeat=False)
+    return fig, anim
 
 
 if __name__ == "__main__":
@@ -233,7 +393,12 @@ if __name__ == "__main__":
     ap.add_argument("--max-steps", type=int, default=500, help="maximum frontier trips")
     ap.add_argument("--cells-per-frame", type=int, default=2, help="cells moved per animation frame")
     ap.add_argument("--seed", type=int, default=0, help="seed for the terrain patches")
-    ap.add_argument("--save", default=None, help="save the figure (PNG for 'all', GIF otherwise)")
+    ap.add_argument("--save", default=None,
+                    help="save instead of showing: a .gif saves the animation; with --strategy all, "
+                         "any other extension (e.g. .png) saves a still figure of the final maps")
+    ap.add_argument("--dpi", type=int, default=60,
+                    help="resolution of a saved GIF; the figure is 13 x 7.5 in (default 60)")
+    ap.add_argument("--fps", type=int, default=15, help="frames per second of a saved GIF")
     args = ap.parse_args()
 
     maps = sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample maps", "*.png")))
@@ -242,12 +407,19 @@ if __name__ == "__main__":
                   max_steps=args.max_steps)
 
     if args.strategy == "all":
-        fig, _ = compare(truth, stations, cost, **common)
-        if args.save:
-            fig.savefig(args.save, dpi=150, bbox_inches="tight")
+        still = bool(args.save) and not args.save.lower().endswith(".gif")
+        results = run_all(truth, stations, cost, record=not still,
+                          cells_per_frame=args.cells_per_frame, **common)
+        if still:
+            plot_final(truth, stations, results, cost).savefig(args.save, dpi=150, bbox_inches="tight")
             print("saved", args.save)
         else:
-            plt.show()
+            fig, anim = animate_compare(truth, stations, results, cost)
+            if args.save:
+                anim.save(args.save, writer=PillowWriter(fps=args.fps), dpi=args.dpi)
+                print("saved", args.save)
+            else:
+                plt.show()
     else:
         robot, s, frames = simulate(truth, stations, args.strategy, cost=cost,
                                     cells_per_frame=args.cells_per_frame, **common)
@@ -256,7 +428,7 @@ if __name__ == "__main__":
               f"{s['frontiers_visited']} frontier trips | {len(frames)} frames")
         fig, anim = animate(truth, stations, robot, frames, args.strategy, cost)
         if args.save:
-            anim.save(args.save, writer=PillowWriter(fps=15))
+            anim.save(args.save, writer=PillowWriter(fps=args.fps), dpi=args.dpi)
             print("saved", args.save)
         else:
             plt.show()
