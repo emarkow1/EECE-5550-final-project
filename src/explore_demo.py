@@ -9,6 +9,7 @@ Run:
     python explore_demo.py                                  # nearest frontier, opens a window
     python explore_demo.py --strategy max_info_gain --capacity 300
     python explore_demo.py --terrain patches --strategy lowest_energy
+    python explore_demo.py --terrain-file my_terrain.png --strategy all   # hand-painted terrain
     python explore_demo.py --strategy all                   # animate all three side by side
     python explore_demo.py --strategy all --save all.gif    # ... saved as a GIF
     python explore_demo.py --strategy all --save all.png    # still figure of the final maps
@@ -22,6 +23,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.animation import FuncAnimation, PillowWriter
 from matplotlib.patches import Rectangle
+from PIL import Image
 
 from battery import Battery
 from occupancy import _dilate8
@@ -56,12 +58,45 @@ def random_terrain(truth, n_patches=6, low=2.0, high=5.0, seed=0):
     return cost
 
 
-def load_world(map_path, scale=8, terrain="flat", seed=0):
-    """Downsampled true map, its charging stations, and a terrain cost (or None)."""
+def load_terrain(path, shape, low=1.0, high=5.0):
+    """Terrain cost from a file, resized to the grid shape (rows, cols).
+
+    .npy: used as the cost directly, so every value must be > 0.
+    Anything else is read as a grayscale image: black (0) costs low, white
+    (255) costs high, and grays fall linearly in between.
+
+    A file of a different size (e.g. painted over the full-resolution map) is
+    area-averaged down to shape, so each grid cell gets the mean cost of the
+    pixels it covers.
+    """
+    if path.lower().endswith(".npy"):
+        cost = np.load(path).astype(np.float32)
+    else:
+        gray = np.asarray(Image.open(path).convert("L"), dtype=np.float32) / 255.0
+        cost = low + gray * (high - low)
+    if cost.ndim != 2:
+        raise ValueError(f"Terrain {path} must be 2-D, got shape {cost.shape}.")
+    if cost.shape != tuple(shape):
+        cost = np.asarray(Image.fromarray(cost, mode="F").resize(
+            (shape[1], shape[0]), Image.Resampling.BOX))
+    if np.any(cost <= 0):
+        raise ValueError(f"Terrain {path} has costs <= 0; every cell must cost more than 0.")
+    return cost.astype(float)
+
+
+def load_world(map_path, scale=8, terrain="flat", seed=0, terrain_file=None, terrain_max=5.0):
+    """Downsampled true map, its charging stations, and a terrain cost (or None).
+
+    terrain_file, if given, replaces terrain: see load_terrain."""
     full = load_map(map_path)
     truth = downsample(full, scale)
     stations = [nearest_free(truth, (r // scale, c // scale)) for r, c in get_stations(map_path, full)]
-    cost = random_terrain(truth, seed=seed) if terrain == "patches" else None
+    if terrain_file:
+        cost = load_terrain(terrain_file, truth.shape, high=terrain_max)
+    elif terrain == "patches":
+        cost = random_terrain(truth, seed=seed)
+    else:
+        cost = None
     return truth, stations, cost
 
 
@@ -388,6 +423,12 @@ if __name__ == "__main__":
     ap.add_argument("--reserve", type=float, default=2.0, help="energy always kept for the trip home")
     ap.add_argument("--terrain", default="flat", choices=["flat", "patches"],
                     help="flat: every cell costs 1; patches: random rough-terrain patches")
+    ap.add_argument("--terrain-file", default=None,
+                    help="terrain cost from a file, overriding --terrain: a grayscale image "
+                         "(black = cost 1, white = --terrain-max) or a .npy cost array; "
+                         "resized to the grid, so it can be painted over the full-size map")
+    ap.add_argument("--terrain-max", type=float, default=5.0,
+                    help="cost of a white pixel in --terrain-file (default 5)")
     ap.add_argument("--radius", type=int, default=8, help="sensor radius in (downsampled) cells")
     ap.add_argument("--scale", type=int, default=8, help="map downsampling factor")
     ap.add_argument("--max-steps", type=int, default=500, help="maximum frontier trips")
@@ -402,7 +443,8 @@ if __name__ == "__main__":
     args = ap.parse_args()
 
     maps = sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample maps", "*.png")))
-    truth, stations, cost = load_world(maps[args.map], args.scale, args.terrain, args.seed)
+    truth, stations, cost = load_world(maps[args.map], args.scale, args.terrain, args.seed,
+                                    args.terrain_file, args.terrain_max)
     common = dict(radius=args.radius, capacity=args.capacity, reserve=args.reserve,
                   max_steps=args.max_steps)
 
