@@ -21,6 +21,9 @@ Cite it as: T. Li, D. Ho, C. Li, D. Zhu, C. Wang, M. Q.-H. Meng, "HouseExpo: A L
 The robot takes up a point in the grid and has a sensor footprint that allows it to reveal the state of the surrounding cells. The sensor footprint is represented by a numpy array that defines the cells it can sense in the surrounding area.
 
 
+`sensor_demo.py` draws a figure of how sensing works: every ray stops at the first occupied cell, so cells behind an obstacle stay unknown even when they are in range (`python sensor_demo.py --save sensor_occlusion.png`).
+
+
 ## Charging stations
 
 Charging stations are fixed set points on each map, stored in `stations.json` as `[row, col]` pixel coordinates in the original map image, keyed by the map's file name. The robot starts docked at the first station (`S0`). A station placed on a wall is moved to the nearest free cell, with a warning. If a map has no saved stations, two random ones are used and a hint is printed.

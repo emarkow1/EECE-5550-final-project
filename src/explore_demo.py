@@ -70,12 +70,12 @@ def simulate(truth, stations, strategy="nearest", cost=None, radius=8, capacity=
              record=True):
     """Run Robot.explore and, if record, keep one snapshot per animation frame.
 
-    capacity: battery size in energy units; default 0.4 * (rows + cols), which
+    capacity: battery size in energy units; default 0.6 * (rows + cols), which
               is too small to cover the whole map from one station.
     Returns (robot, stats, frames).
     """
     if capacity is None:
-        capacity = 0.4 * sum(truth.shape)
+        capacity = 0.6 * sum(truth.shape)
     robot = Robot(Sensor.disk(radius), stations[0], build_unknown_map(truth), cost=cost,
                   battery=Battery(capacity), stations=stations)
     robot.move(robot.position, truth)  # first scan, still docked
@@ -384,7 +384,7 @@ if __name__ == "__main__":
     ap.add_argument("--strategy", default="nearest", choices=list(STRATEGIES) + ["all"],
                     help="frontier-selection strategy, or 'all' to compare them (default nearest)")
     ap.add_argument("--capacity", type=float, default=None,
-                    help="battery capacity in energy units (default 0.4 * (rows + cols))")
+                    help="battery capacity in energy units (default 0.6 * (rows + cols))")
     ap.add_argument("--reserve", type=float, default=2.0, help="energy always kept for the trip home")
     ap.add_argument("--terrain", default="flat", choices=["flat", "patches"],
                     help="flat: every cell costs 1; patches: random rough-terrain patches")
