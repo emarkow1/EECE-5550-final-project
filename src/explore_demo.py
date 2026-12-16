@@ -39,6 +39,9 @@ FRONTIER_COLORS = np.array([
     (0.55, 0.34, 0.29), (0.97, 0.51, 0.75), (1.00, 0.84, 0.00), (0.10, 0.55, 0.55),
 ])
 
+# One line color per strategy in the explored % against energy plots.
+CURVE_COLORS = ("tab:blue", "tab:orange", "tab:purple", "tab:green")
+
 LABELS = {"nearest": "Nearest frontier", "lowest_energy": "Lowest energy",
           "max_info_gain": "Highest information gain"}
 
@@ -107,7 +110,9 @@ def simulate(truth, stations, strategy="nearest", cost=None, radius=8, capacity=
 
     capacity: battery size in energy units; default 0.6 * (rows + cols), which
               is too small to cover the whole map from one station.
-    Returns (robot, stats, frames).
+    Returns (robot, stats, frames). stats["history"] is always filled, record or
+    not: a list of (energy used, fraction explored), one every cells_per_frame
+    cells moved, for plotting exploration against energy.
     """
     if capacity is None:
         capacity = 0.6 * sum(truth.shape)
@@ -119,6 +124,13 @@ def simulate(truth, stations, strategy="nearest", cost=None, radius=8, capacity=
     # Frontiers can drift about one cell per cell moved between frames.
     colors = FrontierColors(tol=cells_per_frame + 2)
     n_free = truth.sum()
+    history = []
+
+    def explored():
+        return float((robot.belief.free() & truth).sum() / n_free)
+
+    def log():
+        history.append((robot.stats["energy"], explored()))
 
     def snap(mode):
         b = robot.belief
@@ -126,14 +138,18 @@ def simulate(truth, stations, strategy="nearest", cost=None, radius=8, capacity=
             pos=robot.position, n_trail=len(robot.trail), level=robot.battery.fraction,
             mode=mode, energy=robot.stats["energy"], recharges=robot.stats["recharges"],
             belief=(b.prob() * 255).astype(np.uint8), frontiers=colors(b.frontiers(min_size=min_size), b.shape),
-            target=robot.target, explored=float((b.free() & truth).sum() / n_free)))
+            target=robot.target, explored=explored()))
 
     def on_move(rb, mode):
         count["moves"] += 1
         if count["moves"] % cells_per_frame == 0:
-            snap("Exploring" if mode == "exploring" else "Returning to charge")
+            log()
+            if record:
+                snap("Exploring" if mode == "exploring" else "Returning to charge")
 
     def on_step(rb, event, path):
+        if not record:
+            return
         if event == "recharged":
             s = rb.stations.index(rb.position)
             start = frames[-1]["level"] if frames else 1.0
@@ -143,12 +159,15 @@ def simulate(truth, stations, strategy="nearest", cost=None, radius=8, capacity=
         elif event == "done":
             snap("Done: no reachable frontier left")
 
+    robot.on_move = on_move
+    log()
     if record:
-        robot.on_move = on_move
         snap("Docked at S0")
     stats = robot.explore(truth, strategy, reserve=reserve, min_size=min_size,
-                          max_steps=max_steps, callback=on_step if record else None)
+                          max_steps=max_steps, callback=on_step)
+    log()
     stats["capacity"] = capacity
+    stats["history"] = history
     return robot, stats, frames
 
 
@@ -332,9 +351,23 @@ def run_all(truth, stations, cost=None, record=False, **kwargs):
     return results
 
 
+def _explored_axis(ax, e_max):
+    """Empty explored % against energy used plot, shared by the still and the animation."""
+    ax.set_xlim(0, max(e_max, 1))
+    ax.set_ylim(0, 105)
+    ax.set_xlabel("Energy used")
+    ax.set_ylabel("Explored %")
+    ax.grid(alpha=0.3)
+
+
 def plot_final(truth, stations, results, cost=None):
-    """Still figure: the true map next to each strategy's final map and route."""
-    fig, axes = plt.subplots(1, len(results) + 1, figsize=(4.2 * (len(results) + 1), 4.8))
+    """Still figure: the true map next to each strategy's final map and route,
+    with explored % against energy used for each strategy underneath."""
+    n = len(results)
+    fig = plt.figure(figsize=(4.2 * (n + 1), 6.4))
+    gs = fig.add_gridspec(2, n + 1, height_ratios=[3, 1.2], hspace=0.28, wspace=0.08,
+                          top=0.84, bottom=0.09, left=0.04, right=0.98)
+    axes = [fig.add_subplot(gs[0, k]) for k in range(n + 1)]
     _draw_terrain(axes[0], truth, cost)
     axes[0].set_title("True map")
     plot_stations(axes[0], stations)
@@ -347,8 +380,14 @@ def plot_final(truth, stations, results, cost=None):
                      f"{st['recharges']} recharges", fontsize=10)
     for ax in axes:
         ax.axis("off")
-    fig.suptitle(f"Battery capacity {next(iter(results.values()))[1]['capacity']:.0f}")
-    fig.tight_layout(rect=(0, 0, 1, 0.94))  # leave room for the suptitle
+
+    ax_h = fig.add_subplot(gs[1, :])
+    _explored_axis(ax_h, max(st["energy"] for _, st, _ in results.values()))
+    for (s, (_, st, _)), c in zip(results.items(), CURVE_COLORS):
+        E, X = np.array(st["history"]).T
+        ax_h.plot(E, X * 100, color=c, lw=2, label=LABELS[s])
+    ax_h.legend(loc="best")
+    fig.suptitle(f"Battery capacity {next(iter(results.values()))[1]['capacity']:.0f}", fontsize=13)
     return fig
 
 
@@ -379,14 +418,9 @@ def animate_compare(truth, stations, results, cost=None, interval=60):
         titles.append(ax.set_title("", fontsize=10))
 
     ax_h = fig.add_subplot(gs[1, :])
-    e_max = max(fr[-1]["energy"] for _, (_, _, fr) in runs)
-    ax_h.set_xlim(0, max(e_max, 1))
-    ax_h.set_ylim(0, 105)
-    ax_h.set_xlabel("Energy used")
-    ax_h.set_ylabel("Explored %")
-    ax_h.grid(alpha=0.3)
+    _explored_axis(ax_h, max(fr[-1]["energy"] for _, (_, _, fr) in runs))
     curves = []
-    for (s, (_, _, frames)), c in zip(runs, ("tab:blue", "tab:orange", "tab:purple", "tab:green")):
+    for (s, (_, _, frames)), c in zip(runs, CURVE_COLORS):
         E = np.array([f["energy"] for f in frames])
         X = np.array([f["explored"] for f in frames]) * 100
         line, = ax_h.plot([], [], color=c, lw=2, label=LABELS[s])
