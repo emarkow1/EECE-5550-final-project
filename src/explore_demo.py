@@ -111,8 +111,9 @@ def simulate(truth, stations, strategy="nearest", cost=None, radius=8, capacity=
     capacity: battery size in energy units; default 0.6 * (rows + cols), which
               is too small to cover the whole map from one station.
     Returns (robot, stats, frames). stats["history"] is always filled, record or
-    not: a list of (energy used, fraction explored), one every cells_per_frame
-    cells moved, for plotting exploration against energy.
+    not: a list of (energy used, fraction explored, battery fraction), one every
+    cells_per_frame cells moved plus one either side of each recharge, for
+    plotting exploration and battery level against energy.
     """
     if capacity is None:
         capacity = 0.6 * sum(truth.shape)
@@ -130,7 +131,7 @@ def simulate(truth, stations, strategy="nearest", cost=None, radius=8, capacity=
         return float((robot.belief.free() & truth).sum() / n_free)
 
     def log():
-        history.append((robot.stats["energy"], explored()))
+        history.append((robot.stats["energy"], explored(), robot.battery.fraction))
 
     def snap(mode):
         b = robot.belief
@@ -142,12 +143,16 @@ def simulate(truth, stations, strategy="nearest", cost=None, radius=8, capacity=
 
     def on_move(rb, mode):
         count["moves"] += 1
+        arrived = mode == "returning" and rb.at_station()
+        if count["moves"] % cells_per_frame == 0 or arrived:
+            log()  # arrived: battery level just before it recharges
         if count["moves"] % cells_per_frame == 0:
-            log()
             if record:
                 snap("Exploring" if mode == "exploring" else "Returning to charge")
 
     def on_step(rb, event, path):
+        if event == "recharged":
+            log()  # back to full, at the same energy used
         if not record:
             return
         if event == "recharged":
@@ -360,13 +365,29 @@ def _explored_axis(ax, e_max):
     ax.grid(alpha=0.3)
 
 
+def _battery_axis(ax, e_max):
+    """Empty battery % against energy used plot, shared by the still and the animation."""
+    ax.set_xlim(0, max(e_max, 1))
+    ax.set_ylim(0, 105)
+    ax.set_xlabel("Energy used")
+    ax.set_ylabel("Battery %")
+    ax.grid(alpha=0.3)
+
+
+def _compare_grid(n):
+    """Figure for n strategies: maps on top, explored % and battery % against
+    energy used underneath."""
+    fig = plt.figure(figsize=(4.2 * (n + 1), 8.4))
+    gs = fig.add_gridspec(3, n + 1, height_ratios=[3, 1.2, 1.2], hspace=0.45, wspace=0.08,
+                          top=0.87, bottom=0.07, left=0.05, right=0.98)
+    return fig, gs
+
+
 def plot_final(truth, stations, results, cost=None):
     """Still figure: the true map next to each strategy's final map and route,
-    with explored % against energy used for each strategy underneath."""
+    with explored % and battery % against energy used for each strategy underneath."""
     n = len(results)
-    fig = plt.figure(figsize=(4.2 * (n + 1), 6.4))
-    gs = fig.add_gridspec(2, n + 1, height_ratios=[3, 1.2], hspace=0.28, wspace=0.08,
-                          top=0.84, bottom=0.09, left=0.04, right=0.98)
+    fig, gs = _compare_grid(n)
     axes = [fig.add_subplot(gs[0, k]) for k in range(n + 1)]
     _draw_terrain(axes[0], truth, cost)
     axes[0].set_title("True map")
@@ -382,10 +403,14 @@ def plot_final(truth, stations, results, cost=None):
         ax.axis("off")
 
     ax_h = fig.add_subplot(gs[1, :])
-    _explored_axis(ax_h, max(st["energy"] for _, st, _ in results.values()))
+    ax_bh = fig.add_subplot(gs[2, :], sharex=ax_h)
+    e_max = max(st["energy"] for _, st, _ in results.values())
+    _explored_axis(ax_h, e_max)
+    _battery_axis(ax_bh, e_max)
     for (s, (_, st, _)), c in zip(results.items(), CURVE_COLORS):
-        E, X = np.array(st["history"]).T
+        E, X, L = np.array(st["history"]).T
         ax_h.plot(E, X * 100, color=c, lw=2, label=LABELS[s])
+        ax_bh.plot(E, L * 100, color=c, lw=1.5, label=LABELS[s])
     ax_h.legend(loc="best")
     fig.suptitle(f"Battery capacity {next(iter(results.values()))[1]['capacity']:.0f}", fontsize=13)
     return fig
@@ -397,13 +422,11 @@ def animate_compare(truth, stations, results, cost=None, interval=60):
     One frame is the same amount of driving (cells_per_frame cells) or
     charging for every robot, so the panels show who gets where first. A run
     that finishes early holds its last frame. Below the maps, explored
-    fraction is plotted against energy used for each strategy.
+    fraction and battery level are plotted against energy used for each strategy.
     """
     runs = list(results.items())
     n = len(runs)
-    fig = plt.figure(figsize=(4.2 * (n + 1), 6.4))
-    gs = fig.add_gridspec(2, n + 1, height_ratios=[3, 1.2], hspace=0.28, wspace=0.08,
-                          top=0.84, bottom=0.09, left=0.04, right=0.98)
+    fig, gs = _compare_grid(n)
 
     ax_t = fig.add_subplot(gs[0, 0])
     _draw_terrain(ax_t, truth, cost)
@@ -418,13 +441,18 @@ def animate_compare(truth, stations, results, cost=None, interval=60):
         titles.append(ax.set_title("", fontsize=10))
 
     ax_h = fig.add_subplot(gs[1, :])
-    _explored_axis(ax_h, max(fr[-1]["energy"] for _, (_, _, fr) in runs))
+    ax_bh = fig.add_subplot(gs[2, :], sharex=ax_h)
+    e_max = max(fr[-1]["energy"] for _, (_, _, fr) in runs)
+    _explored_axis(ax_h, e_max)
+    _battery_axis(ax_bh, e_max)
     curves = []
     for (s, (_, _, frames)), c in zip(runs, CURVE_COLORS):
         E = np.array([f["energy"] for f in frames])
         X = np.array([f["explored"] for f in frames]) * 100
+        L = np.array([f["level"] for f in frames]) * 100
         line, = ax_h.plot([], [], color=c, lw=2, label=LABELS[s])
-        curves.append((line, E, X))
+        bline, = ax_bh.plot([], [], color=c, lw=1.5)
+        curves.append((line, bline, E, X, L))
     ax_h.legend(loc="lower right")
     cap = runs[0][1][1]["capacity"]
     fig.suptitle(f"Battery capacity {cap:.0f}", fontsize=13)
@@ -432,7 +460,7 @@ def animate_compare(truth, stations, results, cost=None, interval=60):
     n_frames = max(len(fr) for _, (_, _, fr) in runs)
 
     def update(i):
-        for (s, (_, _, frames)), panel, title, (line, E, X) in zip(runs, panels, titles, curves):
+        for (s, (_, _, frames)), panel, title, (line, bline, E, X, L) in zip(runs, panels, titles, curves):
             j = min(i, len(frames) - 1)
             f = frames[j]
             panel.update(f)
@@ -441,6 +469,7 @@ def animate_compare(truth, stations, results, cost=None, interval=60):
                            f"recharges {f['recharges']}")
             title.set_color(_battery_color(f["level"]) if f["level"] <= 0.2 else "black")
             line.set_data(E[:j + 1], X[:j + 1])
+            bline.set_data(E[:j + 1], L[:j + 1])
         return []
 
     anim = FuncAnimation(fig, update, frames=n_frames, interval=interval, repeat=False)
