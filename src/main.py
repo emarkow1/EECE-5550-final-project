@@ -5,8 +5,11 @@ import matplotlib.pyplot as plt
 
 from occupancy import BeliefGrid
 from sensor import Sensor, bresenham
+from robot import Robot
 from stations import load_stations, random_stations, plot_stations
 
+
+# Module-level helpers: stations.py and battery_demo.py import these directly.
 
 def load_map(img_path, threshold=128):
     """Load a grayscale map image as a bool array, True = free."""
@@ -27,8 +30,8 @@ def build_unknown_map(truth, **kwargs):
     return BeliefGrid.from_image(truth, **kwargs)
 
 
-def build_graph(img_path, threshold=128):
-    occ = load_map(img_path, threshold)  # True = free
+def build_graph(occ):
+    """8-connected grid graph over the free cells of a bool map (True = free)."""
     G = nx.Graph()
     rows, cols = occ.shape
     # Only half the neighbors are needed; the graph is undirected, so the other half is covered.
@@ -59,49 +62,59 @@ def get_stations(img_path, truth, n_default=2, seed=0):
     return stations
 
 
-def demo(img_path, radius=25, steps=40, seed=14):
-    """Random-walk a robot from charging station S0, scanning each step, then plot truth vs. belief."""
-    rng = np.random.default_rng(seed)
-    truth = load_map(img_path)
-    belief = build_unknown_map(truth)
-    sensor = Sensor.disk(radius)
-    stations = get_stations(img_path, truth)
+class Map():
+    """A map of the environment: the true occupancy grid, the robot's belief,
+    the free-space graph, and the charging stations."""
 
-    pos = stations[0]  # the robot starts docked at the first station
-    path = [pos]
-    moves = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
-    for _ in range(steps):
-        belief.update(*sensor.sense(pos, truth))
-        for _ in range(10):  # try a few random moves of up to `radius` cells
-            dr, dc = moves[rng.integers(len(moves))]
-            n = int(rng.integers(1, radius))
-            cand = (pos[0] + dr * n, pos[1] + dc * n)
-            in_bounds = 0 <= cand[0] < truth.shape[0] and 0 <= cand[1] < truth.shape[1]
-            # Only accept the move if every cell along the straight line is free.
-            if in_bounds and all(truth[p] for p in bresenham(*pos, *cand)):
-                pos = cand
-                path.append(pos)
-                break
+    def __init__(self, img_path, threshold=128):
+        self.img_path = img_path
+        self.truth = load_map(img_path, threshold)
+        self.belief = build_unknown_map(self.truth)
+        self.graph = build_graph(self.truth)
+        self.stations = get_stations(img_path, self.truth)
 
-    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-    axes[0].imshow(truth, cmap="gray")
-    axes[0].set_title("True map")
-    axes[1].imshow(1 - belief.prob(), cmap="gray", vmin=0, vmax=1)
-    axes[1].set_title("Belief (gray = p 0.5)")
-    axes[2].imshow(belief.frontier(), cmap="viridis")
-    axes[2].set_title("Frontier cells")
-    pr, pc = zip(*path)
-    for ax in axes[:2]:
-        ax.plot(pc, pr, "r-", lw=1)
-    for ax in axes:
-        plot_stations(ax, stations)
-        ax.axis("off")
-    plt.tight_layout()
-    return fig, belief, stations
+    def demo(self, radius=25, steps=40, seed=14):
+        """Random-walk a robot from charging station S0, scanning each step, then plot truth vs. belief."""
+        rng = np.random.default_rng(seed)
+        truth, belief = self.truth, self.belief
+        sensor = Sensor.disk(radius)
+
+        pos = self.stations[0]  # the robot starts docked at the first station
+        path = [pos]
+        moves = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
+        for _ in range(steps):
+            belief.update(*sensor.sense(pos, truth))
+            for _ in range(10):  # try a few random moves of up to `radius` cells
+                dr, dc = moves[rng.integers(len(moves))]
+                n = int(rng.integers(1, radius))
+                cand = (pos[0] + dr * n, pos[1] + dc * n)
+                in_bounds = 0 <= cand[0] < truth.shape[0] and 0 <= cand[1] < truth.shape[1]
+                # Only accept the move if every cell along the straight line is free.
+                if in_bounds and all(truth[p] for p in bresenham(*pos, *cand)):
+                    pos = cand
+                    path.append(pos)
+                    break
+
+        fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+        axes[0].imshow(truth, cmap="gray")
+        axes[0].set_title("True map")
+        axes[1].imshow(1 - belief.prob(), cmap="gray", vmin=0, vmax=1)
+        axes[1].set_title("Belief (gray = p 0.5)")
+        axes[2].imshow(belief.frontier_cells(), cmap="viridis")
+        axes[2].set_title("Frontier cells")
+        pr, pc = zip(*path)
+        for ax in axes[:2]:
+            ax.plot(pc, pr, "r-", lw=1)
+        for ax in axes:
+            plot_stations(ax, self.stations)
+            ax.axis("off")
+        plt.tight_layout()
+        return fig, belief, self.stations
 
 
 if __name__ == "__main__":
     import glob, os
     maps = sorted(glob.glob(os.path.join(os.path.dirname(__file__), "sample maps", "*.png")))
-    demo(maps[0])
+    map = Map(maps[0])
+
     plt.show()

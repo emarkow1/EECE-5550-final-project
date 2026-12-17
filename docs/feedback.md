@@ -1,0 +1,2 @@
+# Feedback from Prof. Aksaray
+"She said that we should implement charging stations when it comes to the exploration aspect along with the cost. That we could just focus on frontier based exploration while thinking about the inclusion of charging stations"

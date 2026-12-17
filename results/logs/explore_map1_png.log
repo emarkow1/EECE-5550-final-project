@@ -1,0 +1,6 @@
+
+strategy          explored  distance    energy  recharges  trips
+nearest                44%      2188      2188         16     75
+lowest_energy          44%      2188      2188         16     75
+max_info_gain          45%      3017      3017         23     43
+saved /Users/ethanmarkow/repos/EECE-5550-final-project/results/map1.png
